@@ -31,13 +31,19 @@
 #include <BLEDevice.h>
 #include "ChordsInfo.h"
 #include "StreamRows.h"
-#include <esp_gatt_common_api.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <Adafruit_NeoPixel.h>
 #include <sdkconfig.h>
 #if defined(CONFIG_BLUEDROID_ENABLED)
-#include <BLE2902.h>  // NimBLE adds the 0x2902 CCCD automatically for NOTIFY/INDICATE characteristics
+#include <BLE2902.h>
+#include <esp_gatt_common_api.h>
+#elif defined(CONFIG_NIMBLE_ENABLED)
+#include <host/ble_gatt.h>
+#include <host/ble_hs_mbuf.h>
+#include <os/os_mbuf.h>
+#else
+#error "Select the Bluedroid or NimBLE host."
 #endif
 #include "hal/efuse_hal.h"
 #include "esp_idf_version.h"
@@ -57,10 +63,6 @@
 #include "esp_adc/adc_cali_scheme.h"  // Curve-fitting calibration scheme
 #include "hal/adc_types.h"            // adc_atten_t, bit width, etc.
 #include "soc/soc_caps.h"             // SOC_ADC_DIGI_RESULT_BYTES
-
-#if !defined(CONFIG_BLUEDROID_ENABLED)
-#error "This transport requires ESP32 Bluedroid."
-#endif
 
 // ----- Chip-specific Pin Definitions -----
 //
@@ -245,49 +247,59 @@ void sleepWhenLowBattery();
 #define BLE_REQUEST_CONN_PARAMS(server, ...) (server)->updateConnParams(__VA_ARGS__)
 #endif
 
-class Subscription : public BLEDescriptorCallbacks {
+// Bluedroid reports the result of notify() synchronously to onStatus.
+#if defined(CONFIG_BLUEDROID_ENABLED)
+static bool notifyAccepted;
+#endif
+class Subscription : public BLECharacteristicCallbacks
+#if defined(CONFIG_BLUEDROID_ENABLED)
+                   , public BLEDescriptorCallbacks
+#endif
+{
   StreamEpoch &epoch;
-public:
-  explicit Subscription(StreamEpoch &value) : epoch(value) {}
-  void onWrite(BLEDescriptor *descriptor) override {
-    bool enabled = descriptor->getLength() == 2 && descriptor->getValue()[0] == 1 &&
-                   descriptor->getValue()[1] == 0;
+  void setEnabled(bool enabled) {
     if (enabled != bool(epoch)) epoch.set(enabled);
     if (!enabled && &epoch==&enhancedSubscription && StreamEpoch::tag(streaming.snapshot()))
       streaming.set(false);
   }
-};
-
-// Arduino-ESP32 3.2.0 reports esp_ble_gatts_send_indicate(..., false)
-// synchronously through onStatus. SUCCESS_NOTIFY means submitted, not delivered.
-class SubmitStatus : public BLECharacteristicCallbacks {
 public:
+  explicit Subscription(StreamEpoch &value) : epoch(value) {}
   void onRead(BLECharacteristic *c) override {
     // Only advertise enhanced mode if one complete row and status both fit.
     if (c == pEnhanced && !streaming)
       c->setValue(peerMtu.load() >= 14u + 2u*(NUM_CHANNELS-1) ? "CDP2" : "CDP1");
   }
-  bool accepted = false;
-  void onStatus(BLECharacteristic *, Status status, uint32_t) override {
-    accepted = status == Status::SUCCESS_NOTIFY;
+#if defined(CONFIG_BLUEDROID_ENABLED)
+  void onWrite(BLEDescriptor *descriptor) override {
+    setEnabled(descriptor->getLength() == 2 && descriptor->getValue()[0] == 1 &&
+               descriptor->getValue()[1] == 0);
   }
+  void onStatus(BLECharacteristic *, Status status, uint32_t) override {
+    notifyAccepted = status == Status::SUCCESS_NOTIFY;
+  }
+#else
+  void onSubscribe(BLECharacteristic *, ble_gap_conn_desc *desc, uint16_t value) override {
+    if (peerId == desc->conn_handle) setEnabled(value & 1);
+  }
+#endif
 };
-static SubmitStatus submitStatus;
 static Subscription enhancedCCCD(enhancedSubscription);
 static Subscription signalCCCD(signalSubscription), motionCCCD(motionSubscription);
 
-static inline void addCCCD(BLECharacteristic *characteristic, BLEDescriptorCallbacks *cb = nullptr) {
+static inline void addCCCD(BLECharacteristic *characteristic, Subscription *cb = nullptr) {
+  if (cb) characteristic->setCallbacks(cb);
+#if defined(CONFIG_BLUEDROID_ENABLED)
   auto descriptor = new BLE2902();
-  if (cb) {
-    descriptor->setCallbacks(cb);
-    characteristic->setCallbacks(&submitStatus);
-  }
+  if (cb) descriptor->setCallbacks(cb);
   characteristic->addDescriptor(descriptor);
+#endif  // NimBLE creates the CCCD for each notify characteristic.
 }
 
 // ----- BLE Server Callbacks -----
 class MyServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *pServer) override {
+    advertisedMotion.store(true);
+    peerMtu = 23;
     pixels.setPixelColor(0, pixels.Color(0, PIXEL_BRIGHTNESS, 0));  // Green
     pixels.show();
     digitalWrite(LED_BUILTIN, HIGH);
@@ -298,9 +310,7 @@ class MyServerCallbacks : public BLEServerCallbacks {
   }
 #if defined(CONFIG_BLUEDROID_ENABLED)
   void onConnect(BLEServer *pServer, esp_ble_gatts_cb_param_t *param) override {
-    advertisedMotion.store(true);
     peerId = param->connect.conn_id;
-    peerMtu = 23;
     radio::connect(pServer, param);
     BLE_REQUEST_CONN_PARAMS(
       pServer,
@@ -313,11 +323,20 @@ class MyServerCallbacks : public BLEServerCallbacks {
   void onMtuChanged(BLEServer *, esp_ble_gatts_cb_param_t *param) override {
     if (peerId == param->mtu.conn_id && param->mtu.mtu >= 23) peerMtu = param->mtu.mtu;
   }
-#endif
-
   void onDisconnect(BLEServer *, esp_ble_gatts_cb_param_t *param) override {
     radio::disconnected(static_cast<uint8_t>(param->disconnect.reason));
   }
+#else
+  void onConnect(BLEServer *server, ble_gap_conn_desc *desc) override {
+    peerId = desc->conn_handle;
+    radio::connect(server, desc->conn_handle, desc->conn_handle);
+    BLE_REQUEST_CONN_PARAMS(server, desc->conn_handle, 6, 12, 0,
+                            BAND_TIMEOUT ? BAND_TIMEOUT : desc->supervision_timeout);
+  }
+  void onMtuChanged(BLEServer *, ble_gap_conn_desc *desc, uint16_t mtu) override {
+    if (peerId == desc->conn_handle && mtu >= 23) peerMtu = mtu;
+  }
+#endif
   void onDisconnect(BLEServer *pServer) override {
     streaming.set(false);
     peerId = UINT16_MAX;
@@ -722,6 +741,7 @@ void setup() {
 }
 static uint32_t scanTime;
 static bool startPending;
+static bool motionStartFailed;
 static uint32_t lastReport;
 static uint16_t seenAdc, seenFifo;
 // Owned by loop(). Freeze the queued prefix and its producer counters together,
@@ -738,7 +758,7 @@ static void syncSession() {
   const uint32_t signal = framed ? enhancedSubscription.snapshot() : signalSubscription.snapshot();
   const uint32_t motion = framed ? signal : motionSubscription.snapshot();
   bool restart = sessionEpoch != next;
-  if (restart && framed) { seenAdc = adcOverflow; seenFifo = fifoOverflow; }
+  if (restart && framed) seenAdc = adcOverflow;
   if (restart || signalEpoch != signal) {
     // Recreate the DMA pool too: queued conversions predate this epoch.
     adc_dma_stop();
@@ -752,7 +772,14 @@ static void syncSession() {
     motionRows.reset();
     motionClock.reset();
     motionEpoch = motion;
-    configureMotion((next & motion & 1) != 0 && advertisedMotion.load());
+    const bool requested = (next & motion & 1) != 0 && advertisedMotion.load();
+    const bool configured = configureMotion(requested);
+    if (restart && framed) {
+      // A previous STOP fault can prevent the promised stream from starting
+      // without producing a new overflow. Keep that loss through MARK.
+      motionStartFailed = requested && !configured;
+      seenFifo = fifoOverflow;
+    }
   }
   if (restart) {
     cut = {};
@@ -787,7 +814,12 @@ static void pumpStreams() {
              signalRows.dropped, motionRows.dropped};
     }
     static bool waiting = false;
-    if (!esp_ble_get_cur_sendable_packets_num(id)) {
+#if defined(CONFIG_NIMBLE_ENABLED)
+    const bool canSubmit = os_msys_num_free() > 0;
+#else
+    const bool canSubmit = esp_ble_get_cur_sendable_packets_num(id) > 0;
+#endif
+    if (!canSubmit) {
       if (!waiting && (signalRows.size() || motionRows.size())) { blocked.increment(); waiting = true; }
       return;
     }
@@ -798,10 +830,18 @@ static void pumpStreams() {
       c->setValue(bytes, length);
       if (!currentSession() || peerId != id) return false;
       if (c->getLength() != length) { submitFailures.increment(); return false; }
-      submitStatus.accepted = false;
+#if defined(CONFIG_NIMBLE_ENABLED)
+      // The host consumes the mbuf on success and failure. Use this call's
+      // result; NimBLE can also issue onStatus for a different TX event.
+      os_mbuf *packet = ble_hs_mbuf_from_flat(bytes, length);
+      const bool accepted = packet && ble_gatts_notify_custom(id, c->getHandle(), packet) == 0;
+#else
+      notifyAccepted = false;
       c->notify();
-      if (!submitStatus.accepted) submitFailures.increment();
-      return submitStatus.accepted;
+      const bool accepted = notifyAccepted;
+#endif
+      if (!accepted) submitFailures.increment();
+      return accepted;
     };
     const bool marker = cut.active && !cut.signalLeft && !cut.motionLeft && !startPending;
     if (tag && (startPending || marker || millis()-lastReport >= 1000)) {
@@ -809,7 +849,7 @@ static void pumpStreams() {
       uint8_t status[19] = {3,tag};
       cdp::put(status+2,cut.active ? cut.signalEnd : signalRows.next()); cdp::put(status+6,micros());
       // Once saturated, an unchanged counter can no longer certify integrity.
-      const bool uncertain = a != seenAdc || m != seenFifo || a == UINT16_MAX || m == UINT16_MAX ||
+      const bool uncertain = motionStartFailed || a != seenAdc || m != seenFifo || a == UINT16_MAX || m == UINT16_MAX ||
                              signalRows.dropped == UINT16_MAX || motionRows.dropped == UINT16_MAX;
       status[10] = (startPending ? 16 : marker ? 32 : 0) | (uncertain ? 4 : 0);
       cdp::put(status+11,cut.active ? cut.motionEnd : motionRows.next());

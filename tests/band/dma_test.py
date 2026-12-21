@@ -45,18 +45,50 @@ void resetSampleState(){have_mask=0;}
 FifoClock motionClock;
 std::atomic<bool> advertisedMotion{true};
 bool motionRunning=false;
-bool configureMotion(bool active) { motionRunning=active; return true; }
+struct FakeImu {
+  bool working=true, failStop=false;
+  bool detected() {return true;}
+  bool ready() {return working;}
+  bool configure(bool enable) {
+    motionRunning=enable;
+    working=enable || !failStop;
+    return working;
+  }
+} imu;
 struct Sensor { void fifoEnd(){} void fifoStartRec(){} } IMU;
-struct Result {bool accepted;} submitStatus;
+bool notifyAccepted;
 struct BLECharacteristic {
-  unsigned len, seq, flags, marks, endSignal, endMotion;
+  unsigned len, seq, flags, marks, endSignal, endMotion, handle;
+  uint8_t value[271];
   void setValue(const char*){}
   void setValue(uint8_t *p, unsigned n){len=shortWrite ? 0 : n; seq=p[0]; flags=n>=11?p[10]:0;
-    if(n==19 && seq==3 && (flags&32) && !refuse){ ++marks; memcpy(&endSignal,p+2,4);memcpy(&endMotion,p+11,4); }
+    assert(n<=sizeof(value)); memcpy(value,p,len);
   }
   unsigned getLength(){return len;}
-  void notify(){++calls; submitStatus.accepted=!refuse;}
+  unsigned getHandle(){return handle;}
+  void submitted(){
+    ++calls;
+    if(!refuse && len==19 && seq==3 && (flags&32)){
+      ++marks; memcpy(&endSignal,value+2,4); memcpy(&endMotion,value+11,4);
+    }
+  }
+  void notify(){submitted(); notifyAccepted=!refuse;}
 } enhancedChar, *pEnhanced=&enhancedChar, signalChar, motionChar, *pDataCharacteristic=&signalChar, *pIMUCharacteristic=&motionChar;
+#if defined(CONFIG_NIMBLE_ENABLED)
+bool failAllocation=false;
+int os_msys_num_free(){return credits;}
+struct os_mbuf {const void* data; unsigned length;} mbuf;
+os_mbuf* ble_hs_mbuf_from_flat(const void* data, unsigned length){
+  mbuf={data,length}; return failAllocation ? nullptr : &mbuf;
+}
+int ble_gatts_notify_custom(unsigned id,unsigned handle,os_mbuf* packet){
+  assert(id==peerId && handle<3 && packet==&mbuf);
+  BLECharacteristic* targets[]={&signalChar,&motionChar,&enhancedChar};
+  auto* c=targets[handle];
+  assert(packet->length==c->len && !memcmp(packet->data,c->value,c->len));
+  c->submitted(); return refuse ? 1 : 0;
+}
+#endif
 unsigned cursor=0, remaining=0;
 int adc_continuous_read(int, uint8_t* buf, unsigned maxLen, uint32_t* len, int) {
   while(remaining && *len + 4 <= maxLen){
@@ -69,10 +101,12 @@ int adc_continuous_read(int, uint8_t* buf, unsigned maxLen, uint32_t* len, int) 
 }
 '''
 source += sketch[sketch.index('void radioStats('):sketch.index('BLECharacteristic *pDataCharacteristic;')]
+source += sketch[sketch.index('static bool configureMotion(bool active) {'):sketch.index('// The sensor still samples')]
 source += sketch[sketch.index('static uint32_t scanTime;'):sketch.index('void loop() {')]
 source += sketch[sketch.rindex('static void handle_adc_dma_and_notify() {'):]
 source += r'''
 int main() {
+  signalChar.handle=0; motionChar.handle=1; enhancedChar.handle=2;
   remaining=35*4-1;
   handle_adc_dma_and_notify();
   assert(signalRows.size()==34 && have_mask==7);
@@ -177,10 +211,31 @@ int main() {
   advertisedMotion=true; // A fresh idle INFO now allows XYZ.
   streaming.set(true,58); syncSession(); assert(motionRunning);
   puts("idle recovery cannot add an unadvertised XYZ stream");
+  fifoOverflow.n.store(0);
+  imu.failStop=true; streaming.set(false);syncSession();imu.failStop=false;
+  streaming.set(true,59);syncSession();pumpStreams();assert(enhancedChar.flags==20);
+  markRequest=streaming.snapshot();pumpStreams();assert(enhancedChar.flags==36);
+  streaming.set(false);syncSession();advertisedMotion=false;
+  streaming.set(true,60);syncSession();pumpStreams();assert(enhancedChar.flags==16 && !motionRunning);
+  puts("failed FIFO stop marks next advertised motion start and MARK, not signal-only sessions");
+  imu.failStop=true; streaming.set(false);syncSession();
+  streaming.set(true,61);syncSession();pumpStreams();assert(enhancedChar.flags==16);
+  markRequest=streaming.snapshot();pumpStreams();assert(enhancedChar.flags==32);
+#if defined(CONFIG_NIMBLE_ENABLED)
+  streaming.set(true,62);syncSession();
+  remaining=20*4;handle_adc_dma_and_notify();
+  const auto beforeCalls=calls, beforeFailures=unsigned(submitFailures);
+  failAllocation=true; pumpStreams();
+  assert(calls==beforeCalls && submitFailures==beforeFailures+1 && signalRows.size()==20);
+  failAllocation=false; pumpStreams();
+  assert(calls==beforeCalls+2 && !signalRows.size());
+  puts("NimBLE allocation failure retains pending START and data for retry");
+#endif
 }
 '''
 with TemporaryDirectory() as folder:
     binary = Path(folder) / 'dma'
-    subprocess.run(['c++','-std=c++17','-fsanitize=address,undefined','-I',str(base/'NPG-Lite-EMG-Band'),
-                    '-x','c++','-','-o',str(binary)],input=source,text=True,check=True)
-    subprocess.run([binary],check=True)
+    for stack in ('CONFIG_BLUEDROID_ENABLED', 'CONFIG_NIMBLE_ENABLED'):
+        subprocess.run(['c++','-std=c++17','-fsanitize=address,undefined','-D'+stack,'-I',str(base/'NPG-Lite-EMG-Band'),
+                        '-x','c++','-','-o',str(binary)],input=source,text=True,check=True)
+        subprocess.run([binary],check=True)
